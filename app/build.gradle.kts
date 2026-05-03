@@ -64,6 +64,7 @@ dependencies {
     // Sherpa-ONNX 안드로이드 라이브러리 (최신 버전)
     implementation(files("libs/sherpa-onnx-1.12.28.aar"))
 
+
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:okhttp-sse:4.12.0")

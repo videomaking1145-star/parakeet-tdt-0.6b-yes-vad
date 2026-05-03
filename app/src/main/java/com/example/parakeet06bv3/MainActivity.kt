@@ -63,7 +63,7 @@ class MainActivity : AppCompatActivity() {
 
     // Ngrok URL (수시로 바뀔 수 있으니 상단에 배치)
     private val BACKEND_URL = "https://amends-divinely-cauterize.ngrok-free.dev/t_stream"
-
+    private var vadDetector: SileroVadDetector? = null
     // STT (Parakeet-TDT) 관련 변수
     private var recognizer: OfflineRecognizer? = null
     private var audioRecord: AudioRecord? = null
@@ -72,7 +72,8 @@ class MainActivity : AppCompatActivity() {
 
     private val sampleRate = 16000
     private val threshold = 0.1f
-    private val chunkSize = (sampleRate * 0.14).toInt()
+    //private val chunkSize = (sampleRate * 0.14).toInt()
+    private val chunkSize = 1536 // Silero VAD v4 요구 규격과 1:1 매칭 (96ms)
 
     // ML Kit 번역 관련 변수
     private var translator: Translator? = null
@@ -83,7 +84,6 @@ class MainActivity : AppCompatActivity() {
     private val translationList = mutableListOf<TranslationItem>()
     private lateinit var adapter: TranslationAdapter
     private var currentPartialEng = ""
-    private val textMutex = Mutex()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,8 +109,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnStart.setOnClickListener {
             if (permissionManager.hasAudioPermission()) {
                 startListening()
+                Log.d(TAG, "setupButtons: "+"클릭됨")
             } else {
                 permissionManager.requestAudioPermission()
+                Log.d(TAG, "setupButtons: 퍼미션 이슈")
             }
         }
 
@@ -148,9 +150,9 @@ class MainActivity : AppCompatActivity() {
     private fun checkAndInit() {
         Log.d(TAG, "초기화 시퀀스 시작")
         initMlKitTranslator()
-
         if (permissionManager.hasAudioPermission()) {
             initSherpaOnnx()
+            vadDetector = SileroVadDetector(this)
         } else {
             permissionManager.requestAudioPermission()
         }
@@ -213,40 +215,75 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     private fun startListening() {
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
-        if (recognizer == null || translator == null) return
+        if (recognizer == null || translator == null || vadDetector == null){
+            Log.d(TAG, "startListening: 어딘가 무네있어")
+            return
+        }
 
         binding.btnStart.text = "듣는 중..."
-        binding.tvStatus.text = "마이크 작동 중 (음성 입력 대기)"
+        binding.tvStatus.text = "마이크 작동 중 (VAD 감시 모드)"
+
+        vadDetector?.resetStates()
 
         audioRecord = AudioRecord(
             MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2
+            // 버퍼 오버런 방지를 위해 내부 버퍼를 충분히 확보 (최소 버퍼의 4배)
+            AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 4
         )
         audioRecord?.startRecording()
 
         recordingJob = lifecycleScope.launch(Dispatchers.IO) {
             val buffer = ShortArray(chunkSize)
+
+            // 프리롤 버퍼 (과거 프레임 보존용). 5프레임 = 480ms.
+            // 초반 묵음에서 'I' 같은 약한 발음이 나왔을 때 유실을 막기 위함.
+            val HISTORY_SIZE = 5
+            val historyQueue = ArrayDeque<FloatArray>(HISTORY_SIZE)
+
             val recordedFrames = mutableListOf<FloatArray>()
-            var consecutiveLoudFrames = 0
-            var lastLoudTime = System.currentTimeMillis()
+
+            var isSpeaking = false
+            var silenceStartTime = 0L
+            val VAD_THRESHOLD = 0.5f // 50% 확률
+            val SILENCE_DURATION_MS = 200L
+
             val ignoredWords = listOf("hmm", "mhm", "um", "uh", "ah", "oh", "hmm.", "mhm.")
+
+            // CPU 과부하 방지를 위한 STT 스로틀링 타이머
+            var lastPartialTime = System.currentTimeMillis()
 
             while (isActive) {
                 val readResult = audioRecord?.read(buffer, 0, buffer.size) ?: 0
                 if (readResult <= 0) continue
 
+                // 16-bit PCM -> Float 정규화 (-1.0 ~ 1.0)
                 val floatArray = FloatArray(readResult) { buffer[it] / 32768.0f }
-                val volume = floatArray.maxOfOrNull { abs(it) } ?: 0f
-                val currentTime = System.currentTimeMillis()
 
-                if (volume > threshold && volume < 0.90f) {
-                    consecutiveLoudFrames++
-                    lastLoudTime = currentTime
+                // VAD 추론 (항상 1536 크기 보장)
+                if (floatArray.size != 1536) continue
+                val vadProb = vadDetector?.analyze(floatArray) ?: 0f
+
+                if (vadProb >= VAD_THRESHOLD) {
+                    // [상태: 음성 감지]
+                    if (!isSpeaking) {
+                        isSpeaking = true
+                        Log.d(TAG, "[VAD] 발화 트리거. 프리롤 데이터(${historyQueue.size}프레임) 병합.")
+
+                        // 발화가 감지된 순간, 보류해두었던 과거 프레임을 모두 쏟아넣어 앞부분 잘림 방지
+                        recordedFrames.addAll(historyQueue)
+                        historyQueue.clear()
+                    }
+
                     recordedFrames.add(floatArray)
+                    silenceStartTime = 0L // 묵음 타이머 초기화
 
-                    if (consecutiveLoudFrames >= 2 && currentRecognitionJob?.isActive != true) {
+                    // Partial STT 처리 (96ms마다 호출하면 CPU가 터지므로 300ms 주기로 스로틀링)
+                    val currentTime = System.currentTimeMillis()
+                    if (currentTime - lastPartialTime > 130L && currentRecognitionJob?.isActive != true) {
+                        lastPartialTime = currentTime
                         val currentAudioChunk = recordedFrames.flatMap { it.asIterable() }.toFloatArray()
+
                         currentRecognitionJob = launch(Dispatchers.Default) {
                             val partialText = recognizeAudio(currentAudioChunk, "PARTIAL")
                             if (!isActive) return@launch
@@ -265,17 +302,28 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                } else {
-                    consecutiveLoudFrames = 0
-                    if (recordedFrames.isNotEmpty()) {
-                        recordedFrames.add(floatArray)
-                        val silencePassed = currentTime - lastLoudTime
 
-                        // VAD 종료 조건 (문장 끝 감지)
-                        if (silencePassed >= 220) {
+                } else {
+                    // [상태: 묵음 또는 소음]
+                    if (isSpeaking) {
+                        // 발화 중 묵음 감지 시: 꼬리음(Trailing consonants) 보존을 위해 현재 프레임 추가
+                        recordedFrames.add(floatArray)
+
+                        val currentTime = System.currentTimeMillis()
+                        if (silenceStartTime == 0L) silenceStartTime = currentTime
+                        val silencePassed = currentTime - silenceStartTime
+
+                        // 지정된 묵음 시간(220ms) 초과 시 문장 종료
+                        if (silencePassed >= SILENCE_DURATION_MS) {
+                            Log.d(TAG, "[VAD] 묵음 ${silencePassed}ms 지속. 문장 종료 컷.")
+                            isSpeaking = false
+                            silenceStartTime = 0L
+
                             val finalAudioChunk = recordedFrames.flatMap { it.asIterable() }.toFloatArray()
                             recordedFrames.clear()
-                            lastLoudTime = System.currentTimeMillis()
+
+                            // 다음 문장을 위해 VAD 내부 상태 초기화 필수
+                            vadDetector?.resetStates()
                             currentRecognitionJob?.cancel()
 
                             currentRecognitionJob = launch(Dispatchers.Default) {
@@ -284,34 +332,28 @@ class MainActivity : AppCompatActivity() {
                                 val cleanFinal = finalText.trim()
 
                                 if (cleanFinal.isNotBlank() && cleanFinal.lowercase() !in ignoredWords && cleanFinal.length > 1) {
-                                    Log.d(TAG, "[FINAL 감지] 백엔드 요청 준비: $cleanFinal")
-
-                                    // 💡 핵심 수정: 인덱스 확보와 서버 통신을 한 세트로 묶어 UI 스레드 안으로 이동
                                     runOnUiThread {
-                                        // 1. 리스트에 아이템 추가 (이 시점에 itemCount가 늘어남)
                                         adapter.finalizeLastItem(cleanFinal, "번역 중...")
-
-                                        // 2. 정확한 인덱스 계산 (절대 -1이 나올 수 없음)
                                         val itemIndex = adapter.itemCount - 1
-
                                         binding.recyclerView.scrollToPosition(itemIndex)
                                         currentPartialEng = ""
-
-                                        Log.d(TAG, "📡 백엔드 스트리밍 시작 (Index: $itemIndex)")
-
-                                        // 3. 인덱스가 확정된 상태에서 서버 요청 발사
                                         streamTranslation(cleanFinal, itemIndex)
                                     }
                                 }
                             }
                         }
                     } else {
-                        lastLoudTime = currentTime
+                        // 발화 중이 아닐 때: 폐기하지 않고 히스토리 큐에 최신 데이터 유지 (FIFO)
+                        if (historyQueue.size >= HISTORY_SIZE) {
+                            historyQueue.removeFirst()
+                        }
+                        historyQueue.addLast(floatArray)
                     }
                 }
             }
         }
     }
+
     // --- 핵심: SSE 스트리밍 통신 로직 ---
     private fun streamTranslation(query: String, itemIndex: Int) {
         Log.d(TAG, "📡 백엔드 POST 요청 발사: $query (Index: $itemIndex)")
